@@ -1,0 +1,10 @@
+out/
+*.o
+*.elf
+__pycache__/
+# never commit BIOS dumps or recordings
+*.rom
+pcfx_bios*.bin
+bios4c_state.json
+*.mp4
+*.mov
