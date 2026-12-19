@@ -4,18 +4,19 @@
 
    The ROM is compressed first (deflate.c: raw DEFLATE, as zlib reads it;
    stored as is if that does not help), then cut into chunks, one screen each
-   (2387 bytes, Reed-Solomon protected):
+   (2387 bytes, Reed-Solomon protected; 1085 bytes in the wide mode for
+   composite video, chosen with button I before starting):
      0  "C4"              magic
      2  u16 index         chunk number (0 .. count-1; count = the summary)
      4  u16 count         number of data chunks
      6  u16 length        data bytes in this chunk
      8  u32 crc32         of them
-    12  data              up to 2375 bytes of the stream from index * 2375
+    12  data              up to 2375 (wide: 1073) bytes of the stream from index * that
    The summary screen (index == count) holds: u32 ROM size, u32 ROM CRC32,
    u32 stream size, u32 stream CRC32, u8 format (0 = raw, 2 = DEFLATE).
 
    While the ROM is compressed the screen asks to get the camera ready; the
-   codes start when RUN is pressed.
+   codes start when RUN is pressed (I switches standard / wide mode before that).
    Pad: RUN pause/resume, LEFT/RIGHT step (while paused), UP/DOWN speed,
    SELECT back to the start.  The sequence repeats forever. */
 #include "c4enc.h"
@@ -36,7 +37,9 @@ extern const u8 test_rom[];
 #define ROM ((const volatile u8*)0xFFF00000)
 #define ROM_SIZE 0x100000u
 #endif
-#define CHUNK (C4_MSG - 12u)                    /* 2375 */
+static int wide;                                /* wide cells, for composite video */
+#define MSGLEN (wide ? C4_MSG_WIDE : C4_MSG)
+#define CHUNK ((u32)MSGLEN - 12u)               /* 2375, wide 1073 */
 static u8 cbuf[ROM_SIZE + ROM_SIZE / 8 + 64];   /* the compressed stream */
 static const volatile u8* stream;
 static u32 stream_len, stream_crc, nchunk, packed;
@@ -128,7 +131,7 @@ static void put16(u8* p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
 static void put32(u8* p, u32 v) { put16(p, v); put16(p + 2, v >> 16); }
 
 static void make_payload(u32 idx) {
-    for (u32 i = 0; i < C4_MSG; ++i) payload[i] = 0;
+    for (u32 i = 0; i < (u32)MSGLEN; ++i) payload[i] = 0;
     payload[0] = 'C'; payload[1] = '4';
     put16(payload + 2, idx); put16(payload + 4, nchunk);
     if (idx >= nchunk) {                        /* summary */
@@ -147,7 +150,7 @@ static void make_payload(u32 idx) {
 
 static void draw(u32 idx, int paused, int speed) {
     make_payload(idx);
-    c4_render(payload, fb);
+    c4_render(payload, fb, wide);
     /* top margin: this number / the count, the speed, P when paused */
     char line[24], *p = line;
     if (idx >= nchunk) { *p++ = 'C'; *p++ = 'R'; *p++ = 'C'; }
@@ -156,6 +159,7 @@ static void draw(u32 idx, int paused, int speed) {
     if (paused) { *p++ = ' '; *p++ = 'P'; }
     *p = 0;
     text(80, 2, line);
+    if (wide) text(232, 2, "W");
 }
 
 static void show_now(void);
@@ -233,44 +237,53 @@ int main(void) {
     if (stream_len < ROM_SIZE) { stream = cbuf; packed = 2; }
     else { stream = ROM; stream_len = ROM_SIZE; packed = 0; }
     stream_crc = crc_upd(0, stream, stream_len);
-    nchunk = (stream_len + CHUNK - 1) / CHUNK;
-
-    /* ready: wait for RUN */
+    /* ready: wait for RUN; I switches the mode (the number of screens changes with it) */
     {
-        char line[48], *p = line;
-        const char* r = S_READY;
-        while (*r) *p++ = *r++;
-        *p++ = ' ';
-        char num[8], *q = dec(num, nchunk, 4);
-        *q = 0;
-        q = num; while (*q == '0' && q[1]) ++q;       /* no leading zeros */
-        while (*q) *p++ = *q++;
-        r = S_SCREENS;
-        while (*r) *p++ = *r++;
-        *p = 0;
-        char en[40], *e = en;
-        r = "Ready: ";
-        while (*r) *e++ = *r++;
-        q = num; while (*q == '0' && q[1]) ++q;
-        while (*q) *e++ = *q++;
-        r = nchunk == 1 ? " screen" : " screens";
-        while (*r) *e++ = *r++;
-        *e = 0;
-        clear_rows(16, 48);
-        jtext(20, line, 1);
-        jtext(34, en, 3);
-        for (int y = BAR_Y - 2; y < BAR_Y + 6; ++y) for (int x = 46; x < 210; ++x) pset(x, y, 1);
-        jtext(164, S_START, 2);
-        jtext(177, "Start recording, then press RUN.", 2);
-        jtext(198, S_START2, 1);
-        jtext(211, "(RUN pauses at any time.)", 3);
-        show_now();
         u32 prev = eris_pad_read(0);
+        int redraw = 1;
         for (;;) {
+            if (redraw) {
+                redraw = 0;
+                nchunk = (stream_len + CHUNK - 1) / CHUNK;
+                char num[8], *q = dec(num, nchunk, 4);
+                *q = 0;
+                q = num; while (*q == '0' && q[1]) ++q;       /* no leading zeros */
+                char line[48], *p = line;
+                const char* r = S_READY;
+                while (*r) *p++ = *r++;
+                *p++ = ' ';
+                for (const char* t = q; *t; ) *p++ = *t++;
+                r = S_SCREENS;
+                while (*r) *p++ = *r++;
+                *p = 0;
+                char en[40], *e = en;
+                r = "Ready: ";
+                while (*r) *e++ = *r++;
+                for (const char* t = q; *t; ) *e++ = *t++;
+                r = nchunk == 1 ? " screen" : " screens";
+                while (*r) *e++ = *r++;
+                *e = 0;
+                clear_rows(0, H);
+                text(88, 6, "PC-FX BIOS 4C");
+                jtext(18, line, 1);
+                jtext(31, en, 3);
+                jtext(50, wide ? S_MODE_WIDE : S_MODE_STD, 2);
+                jtext(63, wide ? "Mode: wide cells, for composite video" : "Mode: standard", 3);
+                jtext(80, S_MODE_KEY, 1);
+                jtext(93, "Blurry (composite)? Press I to switch.", 3);
+                jtext(112, S_CAM3, 1);
+                jtext(125, "Record at 720p or higher.", 3);
+                jtext(146, S_START, 2);
+                jtext(159, "Start recording, then press RUN.", 2);
+                jtext(180, S_START2, 1);
+                jtext(193, "(RUN pauses at any time.)", 3);
+                show_now();
+            }
             wait_vblank();
-            u32 pad = eris_pad_read(0);
-            if (pad & ~prev & 0x80) break;               /* RUN pressed */
+            u32 pad = eris_pad_read(0), edge = pad & ~prev;
             prev = pad;
+            if (edge & 0x80) break;                      /* RUN pressed */
+            if (edge & 0x01) { wide = !wide; redraw = 1; }   /* I: switch the mode */
         }
     }
 

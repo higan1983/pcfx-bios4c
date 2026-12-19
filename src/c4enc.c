@@ -1,20 +1,21 @@
 /* c4enc.c: the 4-colour screen code (see c4fmt.py for the layout) drawn into a
-   256x240 2-bpp bitmap (16-bit words, leftmost pixel in the top bits). */
+   256x240 2-bpp bitmap (16-bit words, leftmost pixel in the top bits).
+   Standard mode: 2x2-pixel cells, 112 x 100, 11 codewords.  Wide mode (for the
+   blur of composite video): 4x2-pixel cells, 56 x 100, 5 codewords. */
 #include "c4enc.h"
 
 #define GX 16
 #define GY 20
-#define GC 112
 #define GR 100
-#define NB 11
 #define N 249
 #define K 217
 #define NPAR (N - K)
-#define RAW (GC / 4 * (GR - 2))     /* 2744 */
+#define RAW_MAX (112 / 4 * (GR - 2))     /* 2744 */
 
 static unsigned char gexp[512], glog[256], lgen[NPAR];
 static unsigned long mtab[256][NPAR / 4];   /* f * generator, four parity bytes per word (first byte on top) */
 static unsigned short cellword[256];  /* a byte's four cells, two pixels each */
+static unsigned long cellword2[256];  /* wide: a byte's four cells, four pixels each (two words, first on top) */
 static int ready;
 
 static unsigned char gmul(unsigned char a, unsigned char b) { return (!a || !b) ? 0 : gexp[glog[a] + glog[b]]; }
@@ -39,8 +40,14 @@ static void setup(void) {
         }
     for (int b = 0; b < 256; ++b) {
         unsigned short w = 0;
-        for (int k = 0; k < 4; ++k) { int c = (b >> (6 - 2 * k)) & 3; w = (unsigned short)((w << 4) | (c << 2) | c); }
+        unsigned long w2 = 0;
+        for (int k = 0; k < 4; ++k) {
+            int c = (b >> (6 - 2 * k)) & 3;
+            w = (unsigned short)((w << 4) | (c << 2) | c);
+            w2 = (w2 << 8) | (unsigned long)(c * 0x55);
+        }
         cellword[b] = w;
+        cellword2[b] = w2;
     }
     ready = 1;
 }
@@ -65,9 +72,10 @@ static void rs(const unsigned char* msg, unsigned char* par) {
     for (int j = 0; j < NPAR; ++j) par[j] = (unsigned char)(w[j >> 2] >> (24 - 8 * (j & 3)));
 }
 
-void c4_render(const unsigned char* msg, unsigned short fb[C4_H][C4_W / 8]) {
+void c4_render(const unsigned char* msg, unsigned short fb[C4_H][C4_W / 8], int wide) {
     if (!ready) setup();
-    static unsigned char stream[RAW], par[NPAR];
+    const int GC = wide ? 56 : 112, NB = wide ? 5 : 11, RAW = GC / 4 * (GR - 2), BPR = GC / 4;
+    static unsigned char stream[RAW_MAX], par[NPAR], row[28];
     for (int j = 0; j < NB; ++j) {
         const unsigned char* m = msg + j * K;
         rs(m, par);
@@ -85,19 +93,26 @@ void c4_render(const unsigned char* msg, unsigned short fb[C4_H][C4_W / 8]) {
         else { r[1] = 0x5500; r[30] = 0x0055; }          /* x 8..12 and 244..248: white = 01 */
     }
     /* calibration rows (colour (col + row) % 4) and data rows */
-    for (int row = 0; row < GR; ++row) {
-        unsigned short* r0 = fb[GY + row * 2];
-        if (row == 0 || row == GR - 1) {
-            for (int w = 0; w < GC / 4; ++w) {
+    for (int rr = 0; rr < GR; ++rr) {
+        const unsigned char* s;
+        if (rr == 0 || rr == GR - 1) {
+            for (int w = 0; w < BPR; ++w) {
                 unsigned b = 0;
-                for (int k = 0; k < 4; ++k) b = (b << 2) | (unsigned)((w * 4 + k + row) & 3);
-                r0[GX / 8 + w] = cellword[b];
+                for (int k = 0; k < 4; ++k) b = (b << 2) | (unsigned)((w * 4 + k + rr) & 3);
+                row[w] = (unsigned char)b;
+            }
+            s = row;
+        } else s = stream + (rr - 1) * BPR;
+        unsigned short* r0 = fb[GY + rr * 2] + GX / 8;
+        unsigned short* r1 = fb[GY + rr * 2 + 1] + GX / 8;
+        if (wide) {
+            for (int w = 0; w < BPR; ++w) {
+                unsigned long v = cellword2[s[w]];
+                r0[2 * w] = r1[2 * w] = (unsigned short)(v >> 16);
+                r0[2 * w + 1] = r1[2 * w + 1] = (unsigned short)v;
             }
         } else {
-            const unsigned char* s = stream + (row - 1) * (GC / 4);
-            for (int w = 0; w < GC / 4; ++w) r0[GX / 8 + w] = cellword[s[w]];
+            for (int w = 0; w < BPR; ++w) r0[w] = r1[w] = cellword[s[w]];
         }
-        unsigned short* r1 = fb[GY + row * 2 + 1];
-        for (int w = 0; w < GC / 4; ++w) r1[GX / 8 + w] = r0[GX / 8 + w];
     }
 }

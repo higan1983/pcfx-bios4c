@@ -14,15 +14,16 @@ screen is Reed-Solomon protected and carries a CRC32 of its data, and the
 summary screen the CRC32 of the whole ROM, so a finished file is checked end
 to end.
 
-The screen code (PC-FX 256x240; cells are 2x2 pixels, 2 bits each: 0 black,
-1 white, 2 red, 3 cyan):
+The screen code (PC-FX 256x240; cells 2 bits each: 0 black, 1 white, 2 red, 3 cyan):
     white ring  x 8..248,  y 12..228, 4 px thick
-    cell grid   x 16..240 (112 cells), y 20..220 (100 rows)
+    cell grid   x 16..240, y 20..220 (100 rows of 2 px)
+                standard mode: 112 cells of 2 px; wide mode (composite video): 56 cells of 4 px
       row 0, 99   calibration: colour (col + row) % 4
-      rows 1..98  data: 28 bytes per row, 4 cells per byte, high bits left
-11 Reed-Solomon codewords RS(249,217) (GF(256) 0x11D, as QR), byte-interleaved
-(codeword j, byte p -> p*11+j).  Message: "C4" u16 index, u16 count, u16 length,
-u32 crc32, data.
+      rows 1..98  data: 4 cells per byte, high bits left
+Reed-Solomon codewords RS(249,217) (GF(256) 0x11D, as QR), byte-interleaved
+(codeword j, byte p -> p*NB+j); NB = 11 (standard) or 5 (wide).  Message: "C4"
+u16 index, u16 count, u16 length, u32 crc32, data.  The mode is found from the
+video by itself.
 """
 import argparse, json, os, struct, sys, zlib
 
@@ -32,13 +33,9 @@ import cv2
 
 W, H = 256, 240
 DETECT_W = 1280                    # width the ring is searched at
-GX, GY, GC, GR = 16, 20, 112, 100
+GX, GY, GR = 16, 20, 100
 RING = (8, 12, 248, 228)
-NB, N, K = 11, 249, 217
-RAW = GC // 4 * (GR - 2)          # 2744
-MSG = NB * K                       # 2387
-HDR = 10
-DATA = MSG - HDR                   # 2377
+N, K = 249, 217
 
 PAL_RGB = np.array([[0, 0, 0], [255, 255, 255], [209, 30, 17], [31, 237, 241]], np.float32)
 
@@ -84,9 +81,11 @@ def calib_cell(r, c):
     return (c + r) % 4
 
 
-def encode(msg):
-    """msg: MSG bytes -> HxW palette-index image."""
-    assert len(msg) == MSG
+def encode(msg, L=None):
+    """msg: L.MSG bytes -> HxW palette-index image."""
+    L = L or STD
+    GC, NB, RAW, CW = L.GC, L.NB, L.RAW, L.CW
+    assert len(msg) == L.MSG
     cws = [rs_encode(msg[j * K:(j + 1) * K]) for j in range(NB)]
     stream = bytearray(RAW)
     for p in range(N):
@@ -103,7 +102,7 @@ def encode(msg):
         r, c = 1 + i // (GC // 4), (i % (GC // 4)) * 4
         for k in range(4):
             cells[r, c + k] = (b >> (6 - 2 * k)) & 3
-    img[GY:GY + GR * 2, GX:GX + GC * 2] = cells.repeat(2, 0).repeat(2, 1)
+    img[GY:GY + GR * 2, GX:GX + GC * CW] = cells.repeat(2, 0).repeat(CW, 1)
     return img
 
 
@@ -188,25 +187,25 @@ def find_homography(bgr):
     return Hm
 
 
-def sample_cells(bgr, Hm, inset=0.0):
-    """Mean colour (RGB) of each cell: GR x GC x 3."""
+def sample_cells(L, bgr, Hm):
+    """Mean colour (RGB) of each cell: GR x L.GC x 3."""
     # warp the grid area to a clean 4x-per-pixel image, then average each cell's middle
-    S = 3
+    S, mx, my = L.SAMPLE                         # scale, and the margins left out of each cell
     T = np.array([[1 / S, 0, GX], [0, 1 / S, GY], [0, 0, 1]], np.float64)
     M = Hm @ T
-    w, h = GC * 2 * S, GR * 2 * S
+    cw, ch = L.CW * S, 2 * S
+    w, h = L.GC * cw, GR * ch
     warped = cv2.warpPerspective(bgr, M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-    cell = 2 * S
     w32 = warped.astype(np.float32)
     a = 0
-    for dy in range(1, cell - 1):                # each cell's middle (cell-2)^2 pixels
-        for dx in range(1, cell - 1):
-            a = a + w32[dy::cell, dx::cell]
-    a = a / ((cell - 2) ** 2)
+    for dy in range(my, ch - my):                # each cell's middle part
+        for dx in range(mx, cw - mx):
+            a = a + w32[dy::ch, dx::cw]
+    a = a / ((ch - 2 * my) * (cw - 2 * mx))
     return a[..., ::-1].astype(np.float32)          # RGB
 
 
-def _calib_tables():
+def _calib_tables(GC):
     """For each calibration row and colour k: per column, the 4 nearest columns of colour k."""
     t = {}
     for r in (0, GR - 1):
@@ -216,19 +215,35 @@ def _calib_tables():
     return t
 
 
-_CT = _calib_tables()
 _TW = (np.arange(GR, dtype=np.float32) / (GR - 1))[:, None, None, None]
 
 
-def classify(cols):
+class Layout:
+    """Cell grid of one screen-code mode.  standard: 2x2-pixel cells, 112 x 100;
+    wide (for composite video): 4x2-pixel cells, 56 x 100."""
+
+    def __init__(self, name, cw, sample):
+        self.name, self.CW, self.SAMPLE = name, cw, sample
+        self.GC = 224 // cw
+        self.RAW = self.GC // 4 * (GR - 2)
+        self.NB = self.RAW // N
+        self.MSG = self.NB * K
+        self.CT = _calib_tables(self.GC)
+        self.IL = (np.arange(N)[None, :] * self.NB + np.arange(self.NB)[:, None])   # codeword j, byte p -> stream index
+
+
+STD = Layout('standard', 2, (3, 1, 1))     # 2387-byte messages
+WIDE = Layout('wide', 4, (4, 3, 2))        # 1085-byte messages
+LAYOUTS = (STD, WIDE)
+
+
+def classify(L, cols):
     """Nearest of the four colours, from the calibration rows (top/bottom, blended by row)."""
+    _CT = L.CT
     refs = [np.stack([cols[r][_CT[r, k]].mean(1) for k in range(4)], 1) for r in (0, GR - 1)]   # GC x 4 x 3
     ref = refs[0][None] * (1 - _TW) + refs[1][None] * _TW                                       # GR x GC x 4 x 3
     d = ((cols[:, :, None, :] - ref) ** 2).sum(-1)
     return d.argmin(-1).astype(np.uint8)
-
-
-_IL = (np.arange(N)[None, :] * NB + np.arange(NB)[:, None])     # codeword j, byte p -> stream index
 
 
 def cells_to_stream(cells):
@@ -236,24 +251,24 @@ def cells_to_stream(cells):
     return (q[:, 0] << 6) | (q[:, 1] << 4) | (q[:, 2] << 2) | q[:, 3]
 
 
-def cells_to_codewords(cells):
-    cw = cells_to_stream(cells)[_IL]
+def cells_to_codewords(L, cells):
+    cw = cells_to_stream(cells)[L.IL]
     return [bytes(r) for r in cw]
 
 
-def quick_message(cells):
+def quick_message(L, cells):
     """The message if it is already error-free (CRC checks), without Reed-Solomon."""
-    m = cells_to_stream(cells)[_IL][:, :K].reshape(-1).tobytes()
+    m = cells_to_stream(cells)[L.IL][:, :K].reshape(-1).tobytes()
     if m[:2] != b'C4':
         return None
     idx, cnt, n, crc = struct.unpack_from('<HHHI', m, 2)
-    if n > MSG - 12 or zlib.crc32(m[12:12 + n]) & 0xFFFFFFFF != crc:
+    if n > L.MSG - 12 or zlib.crc32(m[12:12 + n]) & 0xFFFFFFFF != crc:
         return None
     return m
 
 
-def _header(cells):
-    h = cells_to_stream(cells)[_IL[0, :6]].tobytes()
+def _header(L, cells):
+    h = cells_to_stream(cells)[L.IL[0, :6]].tobytes()
     if h[:2] != b'C4':
         return None
     return h[2] | (h[3] << 8), h[4] | (h[5] << 8)
@@ -344,17 +359,17 @@ def rs_correct(cw, syn):
     return out[:K].tobytes()
 
 
-def _full_decode(cols, cells):
+def _full_decode(L, cols, cells):
     """Reed-Solomon per codeword, undoing some blur (cell-grid unsharp mask) at a few
     strengths; each codeword takes the first strength at which it decodes."""
     pad = np.pad(cols, ((1, 1), (1, 1), (0, 0)), mode='edge')
     nb = (pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:]) / 4
-    got = [None] * NB
+    got = [None] * L.NB
     for beta in (0.0, 0.5, 1.0, 1.6):
-        c = cells if beta == 0.0 else classify(cols + beta * (cols - nb))
-        cw = cells_to_stream(c)[_IL]
+        c = cells if beta == 0.0 else classify(L, cols + beta * (cols - nb))
+        cw = cells_to_stream(c)[L.IL]
         syn = _syndromes(cw)
-        for j in range(NB):
+        for j in range(L.NB):
             if got[j] is not None:
                 continue
             if not syn[j].any():
@@ -371,17 +386,30 @@ class Reader:
 
     def __init__(self, have=lambda i, c: False):
         self.Hm = None
+        self.L = None                                    # the screen-code mode, once known
         self.have = have
 
-    def _cells(self, bgr, Hm):
-        cols = sample_cells(bgr, Hm)
-        cells = classify(cols)
-        hd = _header(cells)
+    def _cells1(self, L, bgr, Hm):
+        cols = sample_cells(L, bgr, Hm)
+        cells = classify(L, cols)
+        hd = _header(L, cells)
         if hd is None:                                   # blurred: sharpen a little and look again
             pad = np.pad(cols, ((1, 1), (1, 1), (0, 0)), mode='edge')
             nb = (pad[:-2, 1:-1] + pad[2:, 1:-1] + pad[1:-1, :-2] + pad[1:-1, 2:]) / 4
-            hd = _header(classify(cols + 1.0 * (cols - nb)))
+            hd = _header(L, classify(L, cols + 1.0 * (cols - nb)))
         return cols, cells, hd
+
+    def _cells(self, bgr, Hm):
+        """Sample with the known mode, or find the mode (standard or wide) whose header reads.
+        -> (layout, cols, cells, header or None)"""
+        tried = []
+        for L in ((self.L,) if self.L else LAYOUTS):
+            cols, cells, hd = self._cells1(L, bgr, Hm)
+            if hd is not None:
+                self.L = L
+                return L, cols, cells, hd
+            tried.append((L, cols, cells))
+        return tried[0] + (None,) if len(tried) == 1 else (None, tried, None, None)
 
     def read(self, bgr):
         """-> ('skip', idx, cnt) | ('msg', message) | None"""
@@ -390,23 +418,30 @@ class Reader:
         hd = None
         fresh = self.Hm is None
         if self.Hm is not None:
-            cols, cells, hd = self._cells(bgr, self.Hm)
-        if hd is None and not fresh:                     # the camera moved
-            self.Hm = None
+            L, cols, cells, hd = self._cells(bgr, self.Hm)
+        if hd is None and not fresh:                     # the camera moved (or the mode changed)
+            self.Hm = None; self.L = None
             return self.read(bgr)
         if hd is None:                                   # first frame
             Hm = find_homography(bgr)
             if Hm is None:
                 return None
             self.Hm = Hm
-            cols, cells, hd = self._cells(bgr, Hm)
-        if hd is not None and self.have(*hd) and not _syndromes(cells_to_stream(cells)[_IL[:1]]).any():
-            return ('skip',) + hd                        # (only when its codeword is error-free)                        # already have it: skip the slow part
-        m = quick_message(cells)                         # clean frame: no correction needed
+            L, cols, cells, hd = self._cells(bgr, Hm)
+        if L is None:                                    # header unreadable and the mode unknown:
+            for L1, cols1, cells1 in cols:               # try full correction in each mode
+                m = _full_decode(L1, cols1, cells1)
+                if m is not None and m[:2] == b'C4':
+                    self.L = L1
+                    return ('msg', m)
+            return None
+        if hd is not None and self.have(*hd) and not _syndromes(cells_to_stream(cells)[L.IL[:1]]).any():
+            return ('skip',) + hd                        # already have it (its first codeword is error-free): skip the slow part
+        m = quick_message(L, cells)                      # clean frame: no correction needed
         if m is None:
-            m = _full_decode(cols, cells)
+            m = _full_decode(L, cols, cells)
         if (m is None or m[:2] != b'C4') and not fresh:
-            self.Hm = None                               # maybe the camera moved a little: look again
+            self.Hm = None; self.L = None                # maybe the camera moved a little: look again
             return self.read(bgr)
         if m is None or m[:2] != b'C4':
             return None
@@ -414,7 +449,7 @@ class Reader:
 
 
 def decode_frame(bgr):
-    """-> message bytes (MSG) or None."""
+    """-> message bytes or None."""
     r = Reader().read(bgr)
     return r[1] if r and r[0] == 'msg' else None
 
@@ -426,7 +461,11 @@ def peek_index(bgr):
     Hm = find_homography(bgr)
     if Hm is None:
         return None
-    return _header(classify(sample_cells(bgr, Hm)))
+    for L in LAYOUTS:
+        hd = _header(L, classify(L, sample_cells(L, bgr, Hm)))
+        if hd is not None:
+            return hd
+    return None
 
 
 def _frames(path, step, start=0, stop=None):
